@@ -37,13 +37,66 @@ export function parseRecruitingMessage(m,account=""){
  const evidence=subject.slice(0,350);if(company==="Employer unspecified"||role===roleUnknown)confidence="Review";
  return {id:m.id,gmailThreadId:m.threadId||"",company:company.slice(0,120),role:role.slice(0,240),status,stage,channel,summary,next:"Review source email and confirm latest stage.",source:makeSource(m.id,account),sourceTitle:evidence,evidence:"Gmail — reviewed",date:getDate(m),applied:stage==="Applied"&&status==="Awaiting response"?getDate(m):"",priority:["Action requested","Check status","Follow-up needed"].includes(status)?"Review":"Normal",deadline:"",deadlineLabel:"",notes:"",archived:false,confidence};
 }
-export async function readGmail(token,onProgress=()=>{},fetcher=fetch){
- async function get(path,params={}){const u=new URL(API+path);for(const [k,v] of Object.entries(params))if(v)u.searchParams.set(k,v);const res=await fetcher(u.toString(),{headers:{Authorization:"Bearer "+token},credentials:"omit",cache:"no-store"});if(res.status===401)throw new Error("Gmail authorization expired. Connect again.");if(res.status===403)throw new Error("Gmail access not granted, or API disabled. Check Google Cloud and consent.");if(!res.ok)throw new Error("Gmail returned HTTP "+res.status+". Try again later.");return res.json()}
- const profile=await get("/profile");const records=[];let page=null,truncated=false;
- do{const result=await get("/messages",{q:GMAIL_QUERY,maxResults:100,pageToken:page||""});records.push(...(result.messages||[]));page=result.nextPageToken||null;if(records.length>=200){truncated=!!page||records.length>200;break}}while(page);
- const ids=[...new Set(records.slice(0,200).map(m=>m.id))],candidates=[];let failures=0;
- for(let i=0;i<ids.length;i+=8){const batch=await Promise.allSettled(ids.slice(i,i+8).map(id=>get("/messages/"+encodeURIComponent(id),{format:"full"})));for(const r of batch){if(r.status==="fulfilled"){const candidate=parseRecruitingMessage(r.value,profile.emailAddress);if(candidate)candidates.push(candidate)}else{if(/expired|not granted/.test(String(r.reason?.message)))throw r.reason;failures++}}onProgress(Math.min(i+8,ids.length),ids.length)}
- return {account:profile.emailAddress,candidates:candidates.sort((a,b)=>b.date.localeCompare(a.date)),scanned:ids.length,failures,truncated}
+export const GMAIL_PAGE_SIZE=50;
+const QUOTA_BUDGET=4200;
+const QUOTA_WINDOW_MS=61000;
+const limiters=new Map();
+const abortError=()=>new DOMException("Scan cancelled","AbortError");
+export function waitFor(ms,signal){return new Promise((resolve,reject)=>{if(signal?.aborted)return reject(abortError());const done=()=>{signal?.removeEventListener("abort",abort);resolve()};const timer=setTimeout(done,ms);const abort=()=>{clearTimeout(timer);reject(abortError())};signal?.addEventListener("abort",abort,{once:true})})}
+// Google charges 60 units per full message, 5 for list, 1 for profile.
+// Use a sliding local budget below the documented 6,000 units/min/user.
+export function createQuotaLimiter({now=Date.now,wait=waitFor,budget=QUOTA_BUDGET,windowMs=QUOTA_WINDOW_MS}={}){
+ let entries=[];
+ return async function reserve(cost,signal,onWait=()=>{}){
+ for(;;){if(signal?.aborted)throw abortError();const t=now();entries=entries.filter(e=>t-e.t<windowMs);const used=entries.reduce((n,e)=>n+e.cost,0);if(used+cost<=budget){entries.push({t,cost});return}const delay=Math.max(100,entries[0].t+windowMs-t+100);onWait("Pausing "+Math.ceil(delay/1000)+"s to stay within the Gmail quota…");await wait(delay,signal)}
+ };
+}
+function retryAfterMs(res,now){let val;try{val=res.headers?.get("Retry-After")}catch{}if(!val)return 0;const n=Number(val);return Number.isFinite(n)?Math.max(0,n*1000):Math.max(0,Date.parse(val)-now())||0}
+export function gmailErrorInfo(status,payload){const e=payload?.error||{};const reasons=[...(e.errors||[]).map(x=>x.reason),...(e.details||[]).map(x=>x.reason)].filter(Boolean);const joined=reasons.join(" ");const detail=(e.details||[]).find(x=>x.metadata?.window_start_time);const message=String(e.message||"Gmail request failed").slice(0,300);return {status,reasons,message,rate:status===429||status===403&&/rate.?limit.?exceeded/i.test(joined),daily:/daily.?limit/i.test(joined),windowStart:Number(detail?.metadata?.window_start_time)||0}}
+export async function readGmail(token,onProgress=()=>{},fetcher=fetch,options={}){
+ const {pageToken="",expectedAccount="",knownIds=[],seenIds=[],signal,onWait=()=>{},now=Date.now,wait=waitFor,useLimiter=true}=options;
+ let reserve=async()=>{};
+ async function get(path,params={},cost=1){
+  const u=new URL(API+path);for(const [k,v]of Object.entries(params))if(v)u.searchParams.set(k,v);
+  for(let attempt=0;;attempt++){
+   if(signal?.aborted)throw abortError();await reserve(cost,signal,onWait);
+   const res=await fetcher(u.toString(),{headers:{Authorization:"Bearer "+token},cache:"no-store",credentials:"omit",signal});
+   if(res.ok)return res.json();
+   let payload=null;try{payload=await res.json()}catch{}const error=gmailErrorInfo(res.status,payload);const reason=error.reasons[0]||"unknown";
+   if(res.status===401)throw Object.assign(Error("Gmail authorization expired. Connect again."),{reason,status:401});
+   if(error.rate&&!error.daily&&attempt<2){
+    const windowDelay=error.windowStart?Math.max(0,error.windowStart*1000+61000-now()):0;
+    const backoff=error.windowStart?Math.max(1000*2**attempt,windowDelay):Math.max(65000,1000*2**attempt);
+    const delay=Math.max(retryAfterMs(res,now),backoff)+Math.round(Math.random()*500);
+    onWait("Google rate limit reached. Retrying safely in "+Math.ceil(delay/1000)+"s…");await wait(delay,signal);continue;
+   }
+   const prefix=error.rate?"Gmail quota reached":res.status===403?"Gmail denied this request":"Gmail HTTP "+res.status;
+   throw Object.assign(Error(prefix+" ("+reason+"): "+error.message),{reason,status:res.status,quota:error.rate||error.daily})
+  }
+ }
+ const profile=await get("/profile");
+ if(expectedAccount&&expectedAccount!==profile.emailAddress)throw Error("The mailbox changed. Disconnect and start a new refresh rather than mixing mailboxes.");
+ if(useLimiter){const key=profile.emailAddress||"current-mailbox";if(!limiters.has(key))limiters.set(key,createQuotaLimiter());reserve=limiters.get(key)}
+ const page=await get("/messages",{q:GMAIL_QUERY,maxResults:GMAIL_PAGE_SIZE,pageToken},5);
+ const ids=[...new Set((page.messages||[]).map(x=>x.id).filter(Boolean))].slice(0,GMAIL_PAGE_SIZE),known=new Set(knownIds),seen=new Set(seenIds);
+ const pending=ids.filter(id=>!known.has(id)&&!seen.has(id));
+ const candidates=[],readIds=[];let failures=0,unmatched=0,issue="",issueStatus=0;
+ for(let i=0;i<pending.length;i+=4){
+  if(signal?.aborted)throw abortError();
+  const batch=await Promise.allSettled(pending.slice(i,i+4).map(id=>get("/messages/"+encodeURIComponent(id),{format:"full"},60)));
+  for(const [j,r] of batch.entries()){
+   if(r.status==="fulfilled"){
+    readIds.push(pending[i+j]);const candidate=parseRecruitingMessage(r.value,profile.emailAddress);if(candidate)candidates.push(candidate);else unmatched++;
+   }else{
+    if(signal?.aborted)throw abortError();
+    if(r.reason?.status===401||r.reason?.quota||r.reason?.status===403){issue=r.reason.message;issueStatus=r.reason.status}
+    else failures++;
+   }
+  }
+  onProgress(readIds.length+failures,pending.length);
+  if(issue)break;
+ }
+ return {account:profile.emailAddress,candidates:candidates.sort((a,b)=>b.date.localeCompare(a.date)),scanned:readIds.length,readIds,listed:ids.length,known:ids.filter(id=>known.has(id)).length,previouslyRead:ids.filter(id=>!known.has(id)&&seen.has(id)).length,unmatched,failures,nextPageToken:issue?"":(page.nextPageToken||""),retryPage:!!issue,retryPageToken:pageToken,issue,issueStatus};
 }
 const norm=s=>clean(s).toLowerCase().replace(/[^a-z0-9]+/g,"");
 export function suggestTarget(c,rows){const matches=rows.filter(r=>norm(r.company)===norm(c.company)&&norm(r.role)===norm(c.role)&&!/unspecified|not identified|digest|role not identified/i.test(c.company+" "+c.role));return matches.length===1?matches[0].id:""}
